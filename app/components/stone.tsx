@@ -15,9 +15,12 @@ export interface StoneProps {
   createdAt?: number
   isExpanded?: boolean
   isFaded?: boolean
+  /** Hold in progress — the colour rises over `holdMs` */
   isCompleting?: boolean
-  completionProgress?: number
+  holdMs?: number
   isCompleted?: boolean
+  /** Just completed — plays a single outline ripple */
+  celebrate?: boolean
   className?: string
   isDragging?: boolean
   isEditing?: boolean
@@ -40,8 +43,9 @@ export function Stone({
   isExpanded = false,
   isFaded = false,
   isCompleting = false,
-  completionProgress = 0,
+  holdMs = 1200,
   isCompleted = false,
+  celebrate = false,
   className = "",
   isDragging = false,
   isEditing = false,
@@ -63,19 +67,31 @@ export function Stone({
   }
   const shape = useMemo(() => getStoneShapeByHash(id), [id])
   const transform = useMemo(() => getStoneTransform(id), [id])
-  const clipId = useMemo(() => `clip-${id.replace(/[^a-zA-Z0-9]/g, "")}`, [id])
   const fillColor = useMemo(() => getCompletionColor(id), [id])
 
   const w = (isExpanded ? EXPANDED_W : STONE_W) * scale
   const h = (isExpanded ? EXPANDED_H : STONE_H) * scale
 
-  const isFilled = isCompleted || (isCompleting && completionProgress >= 100)
-  const fillProgress = isCompleted ? 100 : completionProgress
-
-  // The clip rect needs to reference the viewBox coordinate system (260 tall)
+  // The clip values reference the viewBox coordinate system (260 tall)
   const viewBoxH = 260
 
-  const textColor = isFilled || (isCompleting && completionProgress > 45) ? "#FFFFFF" : "#000000"
+  // Colour fill is a clipped layer driven by a CSS transition, so a hold
+  // costs no React renders: it rises linearly while held, drains quickly
+  // when released early, and stays once completed.
+  const emptyInset = (shape.bottomY / viewBoxH) * 100
+  const fullInset = ((shape.topY - 2) / viewBoxH) * 100
+  const fillInset = isCompleted ? 0 : isCompleting ? fullInset : emptyInset
+  const fillTransition = isCompleting
+    ? `clip-path ${holdMs}ms linear`
+    : isCompleted
+      ? "none"
+      : "clip-path 0.3s ease-out"
+
+  // Text turns white as the rising colour passes behind it (~mid-stone)
+  const textColor = isCompleted || isCompleting ? "#FFFFFF" : "#000000"
+  const textColorTransition = `color 0.2s ease ${isCompleting ? Math.round(holdMs * 0.5) : 0}ms`
+
+  const pressScale = isDragging ? 1.05 : isCompleting ? 0.97 : 1
 
   const dateStr = createdAt
     ? new Date(createdAt).toLocaleDateString("en-US", { month: "short", day: "numeric" })
@@ -88,7 +104,7 @@ export function Stone({
         width: w,
         height: h,
         opacity: isFaded ? 0.15 : 1,
-        transform: `rotate(${isExpanded ? 0 : transform.rotation}deg) translateX(${isExpanded ? 0 : transform.offsetX}px) ${isDragging ? "scale(1.08)" : "scale(1)"}`,
+        transform: `rotate(${isExpanded ? 0 : transform.rotation}deg) translateX(${isExpanded ? 0 : transform.offsetX}px) scale(${pressScale})`,
         transition: "all 0.35s cubic-bezier(0.4, 0, 0.2, 1)",
         zIndex: isDragging ? 50 : "auto",
         cursor: readOnly ? "default" : isDragging ? "grabbing" : "pointer",
@@ -97,6 +113,7 @@ export function Stone({
       tabIndex={readOnly ? undefined : 0}
       aria-label={`Task: ${text}${isCompleted ? " (completed)" : ""}`}
     >
+      {/* White fill background */}
       <svg
         viewBox={shape.viewBox}
         width={w}
@@ -104,39 +121,68 @@ export function Stone({
         className="absolute inset-0"
         style={{ overflow: "visible" }}
       >
-        <defs>
-          <clipPath id={clipId}>
-            <rect
-              x="0"
-              y={`${viewBoxH - (fillProgress / 100) * viewBoxH}`}
-              width="200"
-              height={`${(fillProgress / 100) * viewBoxH}`}
-            />
-          </clipPath>
-        </defs>
-
-        {/* White fill background */}
         <path d={shape.path} fill="#FFFFFF" />
+      </svg>
 
-        {/* Color fill -- rises from bottom during hold, stays when completed */}
-        {(isCompleting || isCompleted) && fillProgress > 0 && (
-          <path
-            d={shape.path}
-            fill={fillColor}
-            clipPath={`url(#${clipId})`}
-          />
-        )}
+      {/* Color fill -- rises from bottom during hold, stays when completed */}
+      <div
+        className="absolute inset-0"
+        style={{
+          clipPath: `inset(${fillInset}% 0 0 0)`,
+          transition: fillTransition,
+        }}
+      >
+        <svg
+          viewBox={shape.viewBox}
+          width={w}
+          height={h}
+          className="absolute inset-0"
+          style={{ overflow: "visible" }}
+        >
+          <path d={shape.path} fill={fillColor} />
+        </svg>
+      </div>
 
-        {/* Thin dark outline */}
+      {/* Thin dark outline */}
+      <svg
+        viewBox={shape.viewBox}
+        width={w}
+        height={h}
+        className="absolute inset-0"
+        style={{ overflow: "visible" }}
+      >
         <path
           d={shape.path}
           fill="none"
-          stroke={isFilled ? fillColor : "#333333"}
+          stroke={isCompleted ? fillColor : "#333333"}
           strokeWidth="1.5"
           strokeLinejoin="round"
           style={{ transition: "stroke 0.3s ease" }}
         />
       </svg>
+
+      {/* Completion ripple -- the outline expands once and fades */}
+      {celebrate && (
+        <svg
+          viewBox={shape.viewBox}
+          width={w}
+          height={h}
+          className="absolute inset-0 stone-echo pointer-events-none"
+          style={{
+            overflow: "visible",
+            transformOrigin: `50% ${((shape.topY + shape.bottomY) / 2 / viewBoxH) * 100}%`,
+          }}
+          aria-hidden
+        >
+          <path
+            d={shape.path}
+            fill="none"
+            stroke={fillColor}
+            strokeWidth="1.5"
+            strokeLinejoin="round"
+          />
+        </svg>
+      )}
 
       {/* Task text (+ date when expanded) -- centered on the stone shape */}
       <div
@@ -183,14 +229,14 @@ export function Stone({
               fontSize: `${Math.max(11, (isExpanded ? 15 : 13) * scale)}px`,
               wordBreak: "break-word",
               color: textColor,
-              transition: "color 0.3s ease, font-size 0.35s ease",
+              transition: `${textColorTransition}, font-size 0.35s ease`,
               // Tap on the text edits in place; hold still completes
               // (only short taps are intercepted — see onPointerUp)
               pointerEvents: onStartEdit && !readOnly ? "auto" : undefined,
               cursor: onStartEdit && !readOnly ? "text" : undefined,
             }}
             onPointerUp={(e) => {
-              if (onStartEdit && !readOnly && !isCompleting) {
+              if (onStartEdit && !readOnly && !isCompleting && !isDragging) {
                 e.stopPropagation()
                 onStartEdit()
               }

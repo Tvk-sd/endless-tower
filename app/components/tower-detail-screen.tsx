@@ -5,6 +5,7 @@ import type { CompletedSession } from "@/lib/store"
 import { Stone } from "./stone"
 import { AddStoneButton } from "./add-stone-button"
 import { hashString } from "@/lib/stone-paths"
+import { rippleImpact } from "@/lib/motion"
 import {
   TOWER_PAD_TOP,
   STONE_STEP,
@@ -64,9 +65,14 @@ export function TowerDetailScreen({
   }, [newStoneId, tasks.length, scale])
 
   const handleAdd = (text: string) => {
+    // Stones already in the tower get pressed down when the new one lands
+    const below = Array.from(
+      towerRef.current?.querySelectorAll("[data-stone-inner]") ?? []
+    )
     const id = onAddTask(text)
     setNewStoneId(id)
     const fallMs = 640 + (hashString(id) % 160)
+    rippleImpact(below, fallMs * 0.72)
     setTimeout(() => {
       setNewStoneId(null)
       setFallingId(null)
@@ -79,19 +85,6 @@ export function TowerDetailScreen({
       className="flex flex-col h-full"
       style={{ backgroundColor: "#F7F5F0" }}
     >
-      <style>{`
-        @keyframes stone-drop {
-          0%   { transform: translateY(calc(-1 * var(--fall-from, 50dvh))); }
-          72%  { transform: translateY(8px) scale(1.015); }
-          86%  { transform: translateY(-4px) scale(0.995); }
-          100% { transform: translateY(0) scale(1); }
-        }
-        .stone-fall {
-          animation: stone-drop var(--fall-dur, 0.72s) cubic-bezier(0.22, 0.68, 0.35, 1) both;
-          will-change: transform;
-        }
-      `}</style>
-
       <div className="flex items-center justify-between px-6 pt-10 pb-4 flex-shrink-0">
         <button
           onClick={onBack}
@@ -161,6 +154,7 @@ export function TowerDetailScreen({
                     }}
                   >
                     <div
+                      data-stone-inner={task.id}
                       className={task.id === fallingId ? "stone-fall" : ""}
                       style={
                         task.id === newStoneId

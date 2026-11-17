@@ -9,7 +9,8 @@ import { TowerDetailScreen } from "./tower-detail-screen"
 import type { Task, CompletedSession } from "@/lib/store"
 import { generateId, saveState, saveTower } from "@/lib/store"
 import { SaveTowerDialog } from "./save-tower-dialog"
-import { getStoneShapeByHash, getStackOverlap, hashString } from "@/lib/stone-paths"
+import { hashString } from "@/lib/stone-paths"
+import { animate, rippleImpact, nudgeAbove, EASE_SETTLE, EASE_LIFT } from "@/lib/motion"
 import {
   TOWER_PAD_TOP,
   STONE_STEP,
@@ -25,6 +26,28 @@ interface MainScreenProps {
 
 const ENABLE_SWING = false
 
+const HOLD_DELAY_MS = 300 // press this long before the fill starts
+const HOLD_FILL_MS = 1200 // then hold this long to complete
+const DRAG_SLOP_PX = 8 // movement that turns a press into a drag
+
+// One pointer interaction with a stone, from press to release
+interface Gesture {
+  id: string
+  index: number
+  pointerId: number
+  isMouse: boolean
+  canDrag: boolean
+  startX: number
+  startY: number
+  phase: "pending" | "hold" | "drag" | "cancelled"
+  // drag only
+  el: HTMLElement | null
+  originY: number
+  startScroll: number
+  lastY: number
+  over: number
+}
+
 // Single-level undo for destructive actions (delete / complete)
 type UndoAction =
   | { kind: "delete"; task: Task; index: number }
@@ -35,12 +58,13 @@ export function MainScreen({ initialTasks, initialSessions, hasOnboarded }: Main
   const [sessions, setSessions] = useState<CompletedSession[]>(initialSessions)
   const [expandedId, setExpandedId] = useState<string | null>(null)
   const [completingId, setCompletingId] = useState<string | null>(null)
-  const [completionProgress, setCompletionProgress] = useState(0)
+  const [justCompletedId, setJustCompletedId] = useState<string | null>(null)
   const [showArchive, setShowArchive] = useState(false)
   const [selectedSessionId, setSelectedSessionId] = useState<string | null>(null)
   const [showSaveDialog, setShowSaveDialog] = useState(false)
   const [dragIndex, setDragIndex] = useState<number | null>(null)
   const [dragOverIndex, setDragOverIndex] = useState<number | null>(null)
+  const [flipTick, setFlipTick] = useState(0)
   const [newStoneId, setNewStoneId] = useState<string | null>(null)
   const [fallingId, setFallingId] = useState<string | null>(null)
   const [fallFromPx, setFallFromPx] = useState(360)
@@ -50,7 +74,16 @@ export function MainScreen({ initialTasks, initialSessions, hasOnboarded }: Main
   const [undoVisible, setUndoVisible] = useState(false)
   const undoTimersRef = useRef<ReturnType<typeof setTimeout>[]>([])
 
-  const holdTimerRef = useRef<ReturnType<typeof setInterval> | null>(null)
+  const holdTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const gestureRef = useRef<Gesture | null>(null)
+  const autoScrollRef = useRef<number | null>(null)
+  const flipFromRef = useRef<Map<string, number> | null>(null)
+  const flipAnimsRef = useRef<Animation[]>([])
+  const enterIdRef = useRef<string | null>(null)
+  const removingRef = useRef<string | null>(null)
+  const celebrateTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const tasksRef = useRef<Task[]>(initialTasks)
+  tasksRef.current = tasks
   const holdDetectRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const pointerDownTimeRef = useRef<number>(0)
   const lastEditEndRef = useRef<number>(0)
@@ -59,6 +92,79 @@ export function MainScreen({ initialTasks, initialSessions, hasOnboarded }: Main
   const prevTaskCountRef = useRef<number>(initialTasks.length)
   const towerRef = useRef<HTMLDivElement>(null)
   const scale = useTowerScale()
+  const scaleRef = useRef(scale)
+  scaleRef.current = scale
+
+  const innerEl = useCallback(
+    (id: string) =>
+      towerRef.current?.querySelector<HTMLElement>(`[data-stone-inner="${id}"]`) ?? null,
+    []
+  )
+
+  // FLIP, step 1: remember where every stone is on screen right now. Call
+  // just before a change that moves stones (delete, undo, reorder); the
+  // layout effect below then glides each stone from here to its new slot.
+  const snapshotPositions = useCallback(() => {
+    const from = new Map<string, number>()
+    towerRef.current
+      ?.querySelectorAll<HTMLElement>("[data-stone]")
+      .forEach((el) => from.set(el.dataset.stone!, el.getBoundingClientRect().top))
+    flipFromRef.current = from
+    setFlipTick((t) => t + 1)
+  }, [])
+
+  // FLIP, step 2: after the DOM has updated, animate from old to new position
+  useLayoutEffect(() => {
+    const from = flipFromRef.current
+    flipFromRef.current = null
+    if (!from || !towerRef.current) return
+    flipAnimsRef.current.forEach((a) => a.cancel())
+    flipAnimsRef.current = []
+    towerRef.current.querySelectorAll<HTMLElement>("[data-stone]").forEach((el) => {
+      el.style.removeProperty("--drag-y")
+      const prevTop = from.get(el.dataset.stone!)
+      if (prevTop === undefined) return
+      const dy = prevTop - el.getBoundingClientRect().top
+      if (Math.abs(dy) < 1) return
+      const anim = animate(
+        el,
+        [{ transform: `translateY(${dy}px)` }, { transform: "translateY(0)" }],
+        { duration: 440, easing: EASE_SETTLE }
+      )
+      if (anim) flipAnimsRef.current.push(anim)
+    })
+    // A stone restored by undo is set back down into its slot
+    if (enterIdRef.current) {
+      animate(
+        innerEl(enterIdRef.current),
+        [
+          { transform: "translateY(-36px) scale(0.96)", opacity: 0 },
+          { transform: "translateY(0) scale(1)", opacity: 1 },
+        ],
+        { duration: 480, easing: EASE_SETTLE }
+      )
+      enterIdRef.current = null
+    }
+  }, [flipTick, innerEl])
+
+  // Once a hold or drag owns the touch, stop the browser from scrolling
+  useEffect(() => {
+    const el = stackRef.current
+    if (!el) return
+    const onTouchMove = (e: TouchEvent) => {
+      const phase = gestureRef.current?.phase
+      if ((phase === "hold" || phase === "drag") && e.cancelable) e.preventDefault()
+    }
+    el.addEventListener("touchmove", onTouchMove, { passive: false })
+    return () => el.removeEventListener("touchmove", onTouchMove)
+  }, [])
+
+  useEffect(() => {
+    return () => {
+      if (autoScrollRef.current !== null) cancelAnimationFrame(autoScrollRef.current)
+      if (celebrateTimerRef.current) clearTimeout(celebrateTimerRef.current)
+    }
+  }, [])
 
   useEffect(() => {
     saveState({ tasks, sessions, hasOnboarded })
@@ -123,16 +229,21 @@ export function MainScreen({ initialTasks, initialSessions, hasOnboarded }: Main
       text,
       createdAt: Date.now(),
     }
+    // Stones already in the tower get pressed down when the new one lands
+    const below = tasksRef.current
+      .map((t) => innerEl(t.id))
+      .filter((el): el is HTMLElement => !!el)
     // Prepend: the new stone lands on top of the tower
     setTasks((prev) => [newTask, ...prev])
     setNewStoneId(newTask.id)
     const fallMs = 640 + (hashString(newTask.id) % 160)
+    rippleImpact(below, fallMs * 0.72)
     setTimeout(() => {
       setNewStoneId(null)
       setFallingId(null)
       setFallPadPx(0)
     }, fallMs + 120)
-  }, [])
+  }, [innerEl])
 
   // Offer a quiet single-level undo for ~5s; a new destructive action
   // replaces the previous window (spec item 3)
@@ -161,6 +272,9 @@ export function MainScreen({ initialTasks, initialSessions, hasOnboarded }: Main
   const performUndo = useCallback(() => {
     if (!undoAction) return
     if (undoAction.kind === "delete") {
+      // The stone is set back in; the others make room
+      snapshotPositions()
+      enterIdRef.current = undoAction.task.id
       setTasks((prev) => {
         const next = [...prev]
         next.splice(Math.min(undoAction.index, next.length), 0, undoAction.task)
@@ -174,16 +288,38 @@ export function MainScreen({ initialTasks, initialSessions, hasOnboarded }: Main
       )
     }
     clearUndo()
-  }, [undoAction, clearUndo])
+  }, [undoAction, clearUndo, snapshotPositions])
 
   const removeTask = useCallback((id: string) => {
     const index = tasks.findIndex((t) => t.id === id)
     if (index === -1) return
+    if (removingRef.current) return
+    removingRef.current = id
     const task = tasks[index]
-    setTasks((prev) => prev.filter((t) => t.id !== id))
-    setExpandedId(null)
-    armUndo({ kind: "delete", task, index })
-  }, [tasks, armUndo])
+    const commit = () => {
+      removingRef.current = null
+      // The tower closes the gap once the stone is gone
+      snapshotPositions()
+      setTasks((prev) => prev.filter((t) => t.id !== id))
+      setExpandedId(null)
+      armUndo({ kind: "delete", task, index })
+    }
+    // The stone is lifted off the tower before it disappears
+    const lift = animate(
+      innerEl(id),
+      [
+        { transform: "translateY(0) scale(1)", opacity: 1 },
+        { transform: "translateY(-36px) scale(0.96)", opacity: 0 },
+      ],
+      { duration: 360, easing: EASE_LIFT, fill: "forwards" }
+    )
+    if (lift) {
+      lift.onfinish = commit
+      lift.oncancel = commit
+    } else {
+      commit()
+    }
+  }, [tasks, armUndo, innerEl, snapshotPositions])
 
   const updateTaskText = useCallback((id: string, text: string) => {
     setTasks((prev) =>
@@ -200,10 +336,33 @@ export function MainScreen({ initialTasks, initialSessions, hasOnboarded }: Main
       prev.map((t) => (t.id === id ? { ...t, completedAt } : t))
     )
     setCompletingId(null)
-    setCompletionProgress(0)
     holdActiveRef.current = false
+    if (gestureRef.current?.id === id) gestureRef.current.phase = "cancelled"
     armUndo({ kind: "complete", id })
-  }, [armUndo])
+
+    // Payoff: the outline ripples outward, the stone settles, and the
+    // stones resting on it shift a little
+    setJustCompletedId(id)
+    if (celebrateTimerRef.current) clearTimeout(celebrateTimerRef.current)
+    celebrateTimerRef.current = setTimeout(() => setJustCompletedId(null), 1000)
+    animate(
+      innerEl(id),
+      [
+        { transform: "scale(1)" },
+        { transform: "scale(1.035)", offset: 0.4 },
+        { transform: "scale(1)" },
+      ],
+      { duration: 720, easing: EASE_SETTLE }
+    )
+    const index = tasksRef.current.findIndex((t) => t.id === id)
+    nudgeAbove(
+      tasksRef.current
+        .slice(0, Math.max(index, 0))
+        .reverse()
+        .map((t) => innerEl(t.id))
+        .filter((el): el is HTMLElement => !!el)
+    )
+  }, [armUndo, innerEl])
 
   const addTaskToSession = useCallback((sessionId: string, text: string) => {
     const newTask: Task = {
@@ -231,19 +390,23 @@ export function MainScreen({ initialTasks, initialSessions, hasOnboarded }: Main
       holdDetectRef.current = null
     }
     if (holdTimerRef.current) {
-      clearInterval(holdTimerRef.current)
+      clearTimeout(holdTimerRef.current)
       holdTimerRef.current = null
     }
   }, [])
 
-  // Tap on the stone's text — cancel any pending hold and switch to editing
-  const startEdit = useCallback((id: string) => {
+  const cancelHold = useCallback(() => {
     clearAllTimers()
     setCompletingId(null)
-    setCompletionProgress(0)
     holdActiveRef.current = false
-    setEditingId(id)
   }, [clearAllTimers])
+
+  // Tap on the stone's text — cancel any pending hold and switch to editing
+  const startEdit = useCallback((id: string) => {
+    cancelHold()
+    gestureRef.current = null
+    setEditingId(id)
+  }, [cancelHold])
 
   const finishEdit = useCallback((id: string, text?: string) => {
     if (text) updateTaskText(id, text)
@@ -254,7 +417,7 @@ export function MainScreen({ initialTasks, initialSessions, hasOnboarded }: Main
   }, [updateTaskText])
 
   const handlePointerDown = useCallback(
-    (id: string, isCompleted: boolean) => {
+    (e: React.PointerEvent<HTMLDivElement>, id: string, index: number, isCompleted: boolean) => {
       if (editingId) {
         pointerDownTimeRef.current = Date.now()
         return
@@ -264,83 +427,201 @@ export function MainScreen({ initialTasks, initialSessions, hasOnboarded }: Main
         pointerDownTimeRef.current = Date.now()
         return
       }
+      if (e.pointerType === "mouse" && e.button !== 0) return
+      if (gestureRef.current?.phase === "drag") return
       clearAllTimers()
       pointerDownTimeRef.current = Date.now()
       holdActiveRef.current = false
+      gestureRef.current = {
+        id,
+        index,
+        pointerId: e.pointerId,
+        isMouse: e.pointerType === "mouse",
+        canDrag: !isCompleted,
+        startX: e.clientX,
+        startY: e.clientY,
+        phase: "pending",
+        el: e.currentTarget,
+        originY: e.clientY,
+        startScroll: 0,
+        lastY: e.clientY,
+        over: index,
+      }
 
-      // Only start hold-to-complete for non-completed stones
+      // Only start hold-to-complete for non-completed stones. The fill
+      // itself is a CSS transition inside <Stone>; here we only time it.
       if (!isCompleted) {
         holdDetectRef.current = setTimeout(() => {
           holdDetectRef.current = null
+          if (gestureRef.current?.id !== id || gestureRef.current.phase !== "pending") return
+          gestureRef.current.phase = "hold"
           holdActiveRef.current = true
           setCompletingId(id)
-          setCompletionProgress(0)
-          const startTime = Date.now()
-
-          holdTimerRef.current = setInterval(() => {
-            const elapsed = Date.now() - startTime
-            const progress = Math.min((elapsed / 1200) * 100, 100)
-            setCompletionProgress(progress)
-
-            if (progress >= 100) {
-              if (holdTimerRef.current) {
-                clearInterval(holdTimerRef.current)
-                holdTimerRef.current = null
-              }
-              completeTask(id)
-            }
-          }, 16)
-        }, 300)
+          holdTimerRef.current = setTimeout(() => {
+            holdTimerRef.current = null
+            completeTask(id)
+          }, HOLD_FILL_MS)
+        }, HOLD_DELAY_MS)
       }
     },
     [expandedId, editingId, completeTask, clearAllTimers]
   )
 
+  // Move the dragged stone with the pointer and work out which slot it is over
+  const updateDrag = useCallback((clientY: number) => {
+    const g = gestureRef.current
+    const stack = stackRef.current
+    if (!g || g.phase !== "drag" || !g.el || !stack) return
+    g.lastY = clientY
+    const step = STONE_STEP * scaleRef.current
+    const count = tasksRef.current.length
+    const raw = clientY - g.originY + (stack.scrollTop - g.startScroll)
+    const min = -g.index * step - step * 0.25
+    const max = (count - 1 - g.index) * step + step * 0.25
+    const offset = Math.min(max, Math.max(min, raw))
+    g.el.style.setProperty("--drag-y", `${offset}px`)
+    const over = Math.min(count - 1, Math.max(0, g.index + Math.round(offset / step)))
+    if (over !== g.over) {
+      g.over = over
+      setDragOverIndex(over)
+    }
+  }, [])
+
+  const startDrag = useCallback(
+    (clientY: number) => {
+      const g = gestureRef.current
+      const stack = stackRef.current
+      if (!g || !g.el || !stack) return
+      cancelHold()
+      g.phase = "drag"
+      g.originY = clientY
+      g.lastY = clientY
+      g.startScroll = stack.scrollTop
+      g.over = g.index
+      try {
+        g.el.setPointerCapture(g.pointerId)
+      } catch {
+        // pointer already gone — the drag ends on the next up/cancel
+      }
+      setDragIndex(g.index)
+      setDragOverIndex(g.index)
+
+      // Scroll the tower when the stone is held near the top or bottom edge
+      const tick = () => {
+        const cur = gestureRef.current
+        if (!cur || cur.phase !== "drag") {
+          autoScrollRef.current = null
+          return
+        }
+        const rect = stack.getBoundingClientRect()
+        const edge = 72
+        let delta = 0
+        if (cur.lastY < rect.top + edge) delta = -Math.ceil((rect.top + edge - cur.lastY) / 8)
+        else if (cur.lastY > rect.bottom - edge) delta = Math.ceil((cur.lastY - (rect.bottom - edge)) / 8)
+        if (delta !== 0) {
+          const before = stack.scrollTop
+          stack.scrollTop = before + Math.max(-10, Math.min(10, delta))
+          if (stack.scrollTop !== before) updateDrag(cur.lastY)
+        }
+        autoScrollRef.current = requestAnimationFrame(tick)
+      }
+      autoScrollRef.current = requestAnimationFrame(tick)
+    },
+    [cancelHold, updateDrag]
+  )
+
+  const endDrag = useCallback(
+    (commit: boolean) => {
+      const g = gestureRef.current
+      if (!g || g.phase !== "drag") return
+      gestureRef.current = null
+      if (autoScrollRef.current !== null) {
+        cancelAnimationFrame(autoScrollRef.current)
+        autoScrollRef.current = null
+      }
+      try {
+        g.el?.releasePointerCapture(g.pointerId)
+      } catch {
+        // capture already released
+      }
+      // Every stone glides from where it is now to its final slot
+      snapshotPositions()
+      const from = g.index
+      const to = g.over
+      if (commit && from !== to) {
+        setTasks((prev) => {
+          const next = [...prev]
+          const [moved] = next.splice(from, 1)
+          next.splice(to, 0, moved)
+          return next
+        })
+      }
+      setDragIndex(null)
+      setDragOverIndex(null)
+    },
+    [snapshotPositions]
+  )
+
+  const handlePointerMove = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>) => {
+      const g = gestureRef.current
+      if (!g || g.pointerId !== e.pointerId) return
+      if (g.phase === "drag") {
+        updateDrag(e.clientY)
+        return
+      }
+      if (g.phase === "cancelled") return
+      const moved = Math.hypot(e.clientX - g.startX, e.clientY - g.startY)
+      if (moved < DRAG_SLOP_PX) return
+      // Mouse: dragging starts as soon as the stone is pulled.
+      // Touch: an early move is a scroll, so dragging needs the press-and-hold first.
+      if (g.canDrag && (g.isMouse || g.phase === "hold")) {
+        startDrag(e.clientY)
+      } else if (g.phase === "pending") {
+        g.phase = "cancelled"
+        clearAllTimers()
+      }
+    },
+    [updateDrag, startDrag, clearAllTimers]
+  )
+
   const handlePointerUp = useCallback(
     (id: string) => {
+      if (gestureRef.current?.phase === "drag") {
+        endDrag(true)
+        return
+      }
+      gestureRef.current = null
       const duration = Date.now() - pointerDownTimeRef.current
       clearAllTimers()
 
       if (!holdActiveRef.current && duration < 300) {
         // Short tap -- toggle expand for any stone (completed or not)
         if (completingId) return
+        if (removingRef.current) return
         // Ignore the tap that just dismissed an inline edit (input blur)
         if (Date.now() - lastEditEndRef.current < 400) return
         setExpandedId((prev) => (prev === id ? null : id))
       }
 
-      if (holdActiveRef.current && completionProgress < 100) {
-        // Hold released early -- cancel
+      if (holdActiveRef.current) {
+        // Hold released early -- cancel; the fill drains back down
         setCompletingId(null)
-        setCompletionProgress(0)
       }
 
       holdActiveRef.current = false
     },
-    [completingId, completionProgress, clearAllTimers]
+    [completingId, clearAllTimers, endDrag]
   )
 
-  const handleDragStart = useCallback((index: number) => {
-    setDragIndex(index)
-    setExpandedId(null)
-  }, [])
-
-  const handleDragOver = useCallback((index: number) => {
-    setDragOverIndex(index)
-  }, [])
-
-  const handleDragEnd = useCallback(() => {
-    if (dragIndex !== null && dragOverIndex !== null && dragIndex !== dragOverIndex) {
-      setTasks((prev) => {
-        const newTasks = [...prev]
-        const [movedTask] = newTasks.splice(dragIndex, 1)
-        newTasks.splice(dragOverIndex, 0, movedTask)
-        return newTasks
-      })
+  const handlePointerCancel = useCallback(() => {
+    if (gestureRef.current?.phase === "drag") {
+      endDrag(false)
+      return
     }
-    setDragIndex(null)
-    setDragOverIndex(null)
-  }, [dragIndex, dragOverIndex])
+    gestureRef.current = null
+    cancelHold()
+  }, [endDrag, cancelHold])
 
   if (showArchive) {
     const selectedSession = selectedSessionId
@@ -374,18 +655,6 @@ export function MainScreen({ initialTasks, initialSessions, hasOnboarded }: Main
       className="flex flex-col h-full relative"
       style={{ backgroundColor: "#F7F5F0" }}
     >
-      <style>{`
-        @keyframes stone-drop {
-          0%   { transform: translateY(calc(-1 * var(--fall-from, 50dvh))); }
-          72%  { transform: translateY(8px) scale(1.015); }
-          86%  { transform: translateY(-4px) scale(0.995); }
-          100% { transform: translateY(0) scale(1); }
-        }
-        .stone-fall {
-          animation: stone-drop var(--fall-dur, 0.72s) cubic-bezier(0.22, 0.68, 0.35, 1) both;
-          will-change: transform;
-        }
-      `}</style>
       {/* Save button — top-left, visible when tower has stones */}
       {tasks.length > 0 && (
         <button
@@ -458,56 +727,53 @@ export function MainScreen({ initialTasks, initialSessions, hasOnboarded }: Main
               {tasks.map((task, i) => {
                 const isCompleted = !!task.completedAt
                 const topPos = PAD_TOP + i * STEP
+                // While dragging, the stones between the dragged stone's
+                // origin and the slot it hovers over step aside
+                let shift = 0
+                if (dragIndex !== null && dragOverIndex !== null && i !== dragIndex) {
+                  if (dragIndex < dragOverIndex && i > dragIndex && i <= dragOverIndex) shift = -STEP
+                  if (dragOverIndex < dragIndex && i >= dragOverIndex && i < dragIndex) shift = STEP
+                }
+                const isDragged = dragIndex === i
                 return (
                   <div
                     key={task.id}
+                    data-stone={task.id}
                     className="flex flex-col items-center"
                     style={{
                       position: "absolute",
                       top: topPos,
                       left: 0,
                       right: 0,
-                      zIndex: task.id === newStoneId ? tasks.length + 10 : tasks.length - i,
-                      // While a new stone drops in, existing stones' top + the
-                      // container height change in lockstep (net zero on screen)
-                      // — animating top would make the tower visibly jump.
-                      transition: newStoneId ? "none" : "top 0.3s cubic-bezier(0.4, 0, 0.2, 1)",
-                      transform:
-                        dragOverIndex !== null &&
-                        dragIndex !== null &&
-                        i === dragOverIndex &&
-                        i !== dragIndex
-                          ? "translateY(14px)"
-                          : "translateY(0)",
+                      zIndex: isDragged || task.id === newStoneId ? tasks.length + 10 : tasks.length - i,
+                      // Position changes are animated with FLIP transforms
+                      // (see snapshotPositions), never by transitioning `top`
+                      transform: isDragged
+                        ? "translateY(var(--drag-y, 0px))"
+                        : `translateY(${shift}px)`,
+                      transition:
+                        dragIndex !== null && !isDragged
+                          ? `transform 0.32s ${EASE_SETTLE}`
+                          : "none",
+                      touchAction: "pan-y",
+                      WebkitTouchCallout: "none",
                     }}
-                    draggable={!expandedId && !completingId && !isCompleted && !editingId}
-                    onDragStart={(e) => {
-                      e.dataTransfer.effectAllowed = "move"
-                      handleDragStart(i)
-                    }}
-                    onDragOver={(e) => {
-                      e.preventDefault()
-                      handleDragOver(i)
-                    }}
-                    onDragEnd={handleDragEnd}
-                    onPointerDown={() => handlePointerDown(task.id, isCompleted)}
+                    onPointerDown={(e) => handlePointerDown(e, task.id, i, isCompleted)}
+                    onPointerMove={handlePointerMove}
                     onPointerUp={() => handlePointerUp(task.id)}
                     onPointerLeave={() => {
-                      if (holdActiveRef.current && completionProgress < 100) {
-                        clearAllTimers()
-                        setCompletingId(null)
-                        setCompletionProgress(0)
-                        holdActiveRef.current = false
+                      const phase = gestureRef.current?.phase
+                      if (phase === "drag") return
+                      if (holdActiveRef.current) {
+                        gestureRef.current = null
+                        cancelHold()
                       }
                     }}
-                    onPointerCancel={() => {
-                      clearAllTimers()
-                      setCompletingId(null)
-                      setCompletionProgress(0)
-                      holdActiveRef.current = false
-                    }}
+                    onPointerCancel={handlePointerCancel}
+                    onContextMenu={(e) => e.preventDefault()}
                   >
                     <div
+                      data-stone-inner={task.id}
                       className={task.id === fallingId ? "stone-fall" : ""}
                       style={
                         task.id === newStoneId
@@ -526,11 +792,10 @@ export function MainScreen({ initialTasks, initialSessions, hasOnboarded }: Main
                         isExpanded={expandedId === task.id}
                         isFaded={expandedId !== null && expandedId !== task.id}
                         isCompleting={completingId === task.id}
-                        completionProgress={
-                          completingId === task.id ? completionProgress : 0
-                        }
+                        holdMs={HOLD_FILL_MS}
+                        celebrate={justCompletedId === task.id}
                         isCompleted={isCompleted}
-                        isDragging={dragIndex === i}
+                        isDragging={isDragged}
                         isEditing={editingId === task.id}
                         onStartEdit={!isCompleted ? () => startEdit(task.id) : undefined}
                         onSubmitEdit={(text) => finishEdit(task.id, text)}

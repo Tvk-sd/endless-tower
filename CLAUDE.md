@@ -43,17 +43,21 @@ npx tsc --noEmit   # type check (run after any edit)
 - **Completion colors**: defined in `COMPLETION_COLORS` array in `stone-paths.ts`. Color chosen by `hashString(id)`.
 
 ## Animation system
-- `stone-drop` keyframe in `globals.css` — used for new stone fall-in
-- Applied via `.stone-fall` class on a wrapper div in `main-screen.tsx`
-- `newStoneId` state tracks which stone is animating (cleared after 900ms)
-- Duration: `520 + (hashString(id) % 200)ms` — varies per stone
+Motion rule: stones have **weight** — they fall, settle, compress and get lifted. Tuning is calm: small amplitudes, soft easings. No animation library.
+- `lib/motion.ts` — Web Animations API helpers (`animate`, `rippleImpact`, `nudgeAbove`); all are no-ops under `prefers-reduced-motion`
+- `stone-drop` + `stone-echo` keyframes live in `app/globals.css` only (do not redefine inline)
+- **Add**: `.stone-fall` on the new stone (`newStoneId`, duration `640 + (hashString(id) % 160)ms`); stones below get `rippleImpact` at the moment of landing
+- **Hold-to-complete**: the fill is a CSS `clip-path` transition inside `<Stone>` — no per-frame React state. `main-screen.tsx` only runs two timers (300ms to start, 1200ms to complete)
+- **Complete**: outline ripple (`celebrate` prop), settle pulse, `nudgeAbove` on the stones resting on it
+- **Delete / undo / reorder**: positions are animated with FLIP — call `snapshotPositions()` right before the state change. Never transition `top`
+- Stone elements are found via `data-stone` (slot wrapper) and `data-stone-inner` (animated inner div)
 
 ## Patterns to follow
 - Stone shape is always determined by `hashString(id)` — deterministic, not random at runtime
 - All stone transforms (rotation, offsetX) are derived from the same hash — consistent per task
 - `getStackOverlap()` is available but currently not used in the main stack (fixed STEP is used instead)
-- Drag-to-reorder only works on non-completed stones
-- Hold-to-complete: 300ms to start, 1200ms to fill — tracked via `holdTimerRef`
+- Drag-to-reorder only works on non-completed stones. It is built on pointer events (`gestureRef` in `main-screen.tsx`), not HTML5 drag-and-drop
+- Gesture model: tap = expand · hold still = complete · mouse: pull = drag · touch: press-and-hold, then move = drag (an early move is a scroll)
 
 ## Reference material
 - `/Research images/Stones.png` — physical stone reference (pebbles, beach stones)

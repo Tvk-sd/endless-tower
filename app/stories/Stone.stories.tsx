@@ -8,7 +8,6 @@ const meta: Meta<typeof Stone> = {
     layout: 'centered',
   },
   argTypes: {
-    completionProgress: { control: { type: 'range', min: 0, max: 100, step: 1 } },
   },
 }
 
@@ -84,7 +83,6 @@ export const Completing25: Story = {
     text: 'Buy groceries',
     createdAt: CREATED_AT,
     isCompleting: true,
-    completionProgress: 25,
   },
 }
 
@@ -95,7 +93,6 @@ export const Completing75: Story = {
     text: 'Buy groceries',
     createdAt: CREATED_AT,
     isCompleting: true,
-    completionProgress: 75,
   },
 }
 
@@ -130,7 +127,6 @@ export const Playground: Story = {
     isExpanded: false,
     isFaded: false,
     isCompleting: false,
-    completionProgress: 0,
     isCompleted: false,
   },
 }
